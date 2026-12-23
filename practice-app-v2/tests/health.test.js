@@ -9,5 +9,5 @@ after(() => app.close());
 test('GET /api/health answers 200 without auth', async () => {
   const response = await app.request('/api/health');
   assert.equal(response.status, 200);
-  assert.deepEqual(response.body, { ok: true, app: 'practice-app-v2' });
+  assert.deepEqual(response.body, { ok: true, app: 'practice-app-v2', storage: 'memory' });
 });

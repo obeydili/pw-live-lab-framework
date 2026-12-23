@@ -1,10 +1,14 @@
 // Trade Desk Lite: a small, fake order-ticket app to practice test automation against.
-// In-memory store seeded from data/seed.json. Restarting the server (or POST /api/test/reset) resets orders.
+// Its data lives in a store (see store/index.js), seeded from data/seed.json: in memory by default, or in PostgreSQL
+// when DATABASE_URL is set. POST /api/test/reset restores the seed data in both.
 import crypto from 'crypto';
 import express from 'express';
 import fs from 'fs';
 import path from 'path';
 import { fileURLToPath, pathToFileURL } from 'url';
+import { DuplicateClientOrderIdError } from './store/errors.js';
+import { createStore } from './store/index.js';
+import { TICKET_DEFAULTS } from './store/seedOrders.js';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const publicDir = path.join(here, 'public');
@@ -73,9 +77,6 @@ const validateOrder = (body, symbols, fields = Object.keys(FIELD_RULES)) => {
 
 /** Fields a trader may change with PATCH or PUT (symbol is fixed once the order exists). */
 const EDITABLE_FIELDS = ['side', 'quantity', 'limitPrice', 'clientOrderId', 'timeInForce', 'goodTillDate', 'urgent', 'notes'];
-
-/** The V2-07 ticket fields when a request leaves them out. */
-const TICKET_DEFAULTS = { timeInForce: 'Day', goodTillDate: null, urgent: false, notes: null };
 
 /** The V2-07 fields of a valid request body, defaults filled in; an empty note is stored as null. */
 const ticketFields = body => ({
@@ -217,40 +218,26 @@ export const parseCsv = text => {
   return records.filter(record => !(record.fields.length === 1 && record.fields[0].trim() === ''));
 };
 
-export function createApp({ seed = loadSeed(), config: configOverrides = {} } = {}) {
+/**
+ * The Express app. Without a store it keeps its data in memory, even when DATABASE_URL is set: only starting this file
+ * directly (npm start) reads DATABASE_URL. So every test file gets its own private data.
+ */
+export function createApp({ seed = loadSeed(), config: configOverrides = {}, store = createStore({ seed }) } = {}) {
   const app = express();
-  const sessions = new Map(); // token -> username
+  const sessions = new Map(); // token -> username; always in memory, and kept by a reset
   const initialConfig = { ...defaultConfig(), ...configOverrides };
-  // Changed at runtime by POST /api/test/config; reset() restores the defaults.
+  // Changed at runtime by POST /api/test/config; a reset restores the defaults.
   const config = { ...initialConfig };
-  let state;
+  // Goes up with every reset, so fill timers started before it know they are out of date.
+  let resetGeneration = 0;
 
-  const reset = () => {
-    Object.assign(config, initialConfig);
-    state = structuredClone({ orders: seed.orders, nextOrderNumber: seed.nextOrderNumber });
-    state.watchlists = {}; // username -> symbols, in the user's order
-    // Every order carries updatedAt (null until changed); the seed file itself stays as it is.
-    state.orders = state.orders.map(order => ({
-      ...order,
-      updatedAt: order.updatedAt ?? null,
-      // Approved seed orders are long filled; the rest have no execution yet.
-      executionStatus: order.status === 'Approved' ? 'Filled' : null,
-      filledAt: order.status === 'Approved' ? order.decidedAt : null,
-      rejectionReason: order.rejectionReason ?? null,
-      ...TICKET_DEFAULTS,
-      ...Object.fromEntries(Object.keys(TICKET_DEFAULTS).filter(key => order[key] !== undefined).map(key => [key, order[key]])),
-    }));
-  };
-  reset();
-
-  const findUser = username => seed.users.find(user => user.username === username);
   const publicUser = user => ({ username: user.username, role: user.role, displayName: user.displayName });
 
-  const currentUser = req => {
+  const currentUser = async req => {
     const bearer = req.get('authorization')?.match(/^Bearer\s+(.+)$/i)?.[1];
     const token = bearer || parseCookies(req.get('cookie'))[SESSION_COOKIE];
     const username = token && sessions.get(token);
-    return username ? findUser(username) : undefined;
+    return username ? store.getUser(username) : null;
   };
 
   app.use(express.json());
@@ -258,9 +245,9 @@ export function createApp({ seed = loadSeed(), config: configOverrides = {} } = 
 
   // --- API: open routes ---
 
-  app.post('/api/auth/login', (req, res) => {
+  app.post('/api/auth/login', async (req, res) => {
     const { username, password } = req.body || {};
-    const user = findUser(username);
+    const user = await store.getUser(username);
     if (!user || user.password !== password) {
       res.status(401).json({ error: 'Invalid username or password.' });
       return;
@@ -282,14 +269,27 @@ export function createApp({ seed = loadSeed(), config: configOverrides = {} } = 
   });
 
   // Liveness for tools such as the Live Lab: no auth, no side effects, never slowed down.
-  app.get('/api/health', (_req, res) => {
-    res.json({ ok: true, app: 'practice-app-v2' });
+  // With PostgreSQL it also checks the database: 503 when it can't be reached.
+  app.get('/api/health', async (_req, res) => {
+    const health = { ok: true, app: 'practice-app-v2', storage: store.kind };
+    if (store.kind === 'memory') {
+      res.json(health);
+      return;
+    }
+    try {
+      await store.health();
+      res.json({ ...health, db: 'ok' });
+    } catch {
+      res.status(503).json({ ...health, ok: false, db: 'error' });
+    }
   });
 
-  // Test helper: restore seed orders. Sessions survive, so saved storageState files keep working.
-  app.post('/api/test/reset', (_req, res) => {
-    reset();
-    res.json({ ok: true, orders: state.orders.length });
+  // Test helper: restore the seed data. Sessions survive, so saved storageState files keep working.
+  app.post('/api/test/reset', async (_req, res) => {
+    resetGeneration++;
+    Object.assign(config, initialConfig);
+    const { orders } = await store.reset();
+    res.json({ ok: true, orders });
   });
 
   // Test helper: slow the server down (latencyMs) or change how long an approved order takes to fill (fillDelayMs).
@@ -318,8 +318,8 @@ export function createApp({ seed = loadSeed(), config: configOverrides = {} } = 
 
   // --- API: authenticated routes (Bearer token or session cookie) ---
 
-  app.use('/api', (req, res, next) => {
-    const user = currentUser(req);
+  app.use('/api', async (req, res, next) => {
+    const user = await currentUser(req);
     if (!user) {
       res.status(401).json({ error: 'Authentication required.' });
       return;
@@ -344,34 +344,35 @@ export function createApp({ seed = loadSeed(), config: configOverrides = {} } = 
 
   app.get('/api/me', (req, res) => res.json(publicUser(req.user)));
 
-  app.get('/api/symbols', (_req, res) => res.json(seed.symbols));
+  app.get('/api/symbols', async (_req, res) => res.json(await store.listSymbols()));
 
   // Per-user watchlist: PUT replaces the whole list.
-  app.get('/api/watchlist', (req, res) => res.json({ symbols: state.watchlists[req.user.username] ?? [] }));
+  app.get('/api/watchlist', async (req, res) => res.json({ symbols: await store.getWatchlist(req.user.username) }));
 
-  app.put('/api/watchlist', (req, res) => {
+  app.put('/api/watchlist', async (req, res) => {
     const symbols = req.body?.symbols;
-    const valid = Array.isArray(symbols) && symbols.every(symbol => seed.symbols.includes(symbol)) && new Set(symbols).size === symbols.length;
+    const known = await store.listSymbols();
+    const valid = Array.isArray(symbols) && symbols.every(symbol => known.includes(symbol)) && new Set(symbols).size === symbols.length;
     if (!valid) {
       res.status(400).json({ error: 'Validation failed.', details: { symbols: 'Symbols must be an array of unique, valid symbols.' } });
       return;
     }
-    state.watchlists[req.user.username] = [...symbols];
-    res.json({ symbols: state.watchlists[req.user.username] });
+    await store.setWatchlist(req.user.username, symbols);
+    res.json({ symbols });
   });
 
   // A fake, fixed market quote per symbol; asOf is the time of the request.
-  app.get('/api/quotes/:symbol', (req, res) => {
-    const quote = seed.quotes?.[req.params.symbol];
-    if (!seed.symbols.includes(req.params.symbol) || !quote) {
+  app.get('/api/quotes/:symbol', async (req, res) => {
+    const quote = await store.getQuote(req.params.symbol);
+    if (!quote) {
       res.status(404).json({ error: `Symbol ${req.params.symbol} not found.` });
       return;
     }
     res.json({ symbol: req.params.symbol, last: quote.last, bid: quote.bid, ask: quote.ask, asOf: new Date().toISOString() });
   });
 
-  app.get('/api/orders', (req, res) => {
-    const result = queryOrders(state.orders, req.query, seed.symbols);
+  app.get('/api/orders', async (req, res) => {
+    const result = queryOrders(await store.listOrders(), req.query, await store.listSymbols());
     if (result.errors) {
       res.status(400).json({ error: 'Validation failed.', details: result.errors });
       return;
@@ -388,9 +389,9 @@ export function createApp({ seed = loadSeed(), config: configOverrides = {} } = 
   });
 
   // Literal routes before /api/orders/:id (Express 5 would read "export.csv" as an id).
-  app.get('/api/orders/export.csv', (req, res) => {
+  app.get('/api/orders/export.csv', async (req, res) => {
     const { page: _page, pageSize: _pageSize, ...filters } = req.query;
-    const result = queryOrders(state.orders, filters, seed.symbols);
+    const result = queryOrders(await store.listOrders(), filters, await store.listSymbols());
     if (result.errors) {
       res.status(400).json({ error: 'Validation failed.', details: result.errors });
       return;
@@ -403,7 +404,7 @@ export function createApp({ seed = loadSeed(), config: configOverrides = {} } = 
   });
 
   // Each valid row becomes an order (same rules as POST); the other rows are reported by file line.
-  app.post('/api/orders/import', requireRole('trader'), express.text({ type: 'text/csv', limit: '100kb' }), (req, res) => {
+  app.post('/api/orders/import', requireRole('trader'), express.text({ type: 'text/csv', limit: '100kb' }), async (req, res) => {
     if (!req.is('text/csv')) {
       res.status(415).json({ error: 'Content-Type must be text/csv.' });
       return;
@@ -423,6 +424,7 @@ export function createApp({ seed = loadSeed(), config: configOverrides = {} } = 
       res.status(413).json({ error: `CSV can have at most ${MAX_IMPORT_ROWS} rows.` });
       return;
     }
+    const symbols = await store.listSymbols();
     const created = [];
     const createdLines = [];
     const errors = [];
@@ -440,39 +442,40 @@ export function createApp({ seed = loadSeed(), config: configOverrides = {} } = 
         limitPrice: number(raw.limitPrice),
         clientOrderId: raw.clientOrderId ? raw.clientOrderId : null,
       };
-      const rowErrors = validateOrder(row, seed.symbols);
-      if (!rowErrors.clientOrderId && row.clientOrderId && state.orders.some(order => order.clientOrderId === row.clientOrderId)) {
+      const rowErrors = validateOrder(row, symbols);
+      if (!rowErrors.clientOrderId && (await store.hasClientOrderId(row.clientOrderId))) {
         rowErrors.clientOrderId = `clientOrderId ${row.clientOrderId} already exists.`;
       }
       if (Object.keys(rowErrors).length > 0) {
         errors.push({ line: record.line, details: rowErrors });
         continue;
       }
-      created.push(createOrder(row, req.user));
-      createdLines.push(record.line);
+      try {
+        created.push(await store.insertOrder(newOrder(row, req.user)));
+        createdLines.push(record.line);
+      } catch (error) {
+        // Another request took this clientOrderId just now. The rows before this one are already created.
+        if (!(error instanceof DuplicateClientOrderIdError)) throw error;
+        errors.push({ line: record.line, details: { clientOrderId: error.message } });
+      }
     }
     res.json({ created, errors, createdLines });
   });
 
-  app.post('/api/orders', requireRole('trader'), (req, res) => {
-    const errors = validateOrder(req.body, seed.symbols);
+  app.post('/api/orders', requireRole('trader'), async (req, res) => {
+    const errors = validateOrder(req.body, await store.listSymbols());
     if (Object.keys(errors).length > 0) {
       res.status(400).json({ error: 'Validation failed.', details: errors });
       return;
     }
-    const { clientOrderId = null } = req.body;
-    if (clientOrderId && state.orders.some(order => order.clientOrderId === clientOrderId)) {
-      res.status(409).json({ error: `clientOrderId ${clientOrderId} already exists.` });
-      return;
-    }
-    res.status(201).json(createOrder(req.body, req.user));
+    // A duplicate clientOrderId throws; the error handler below answers 409.
+    res.status(201).json(await store.insertOrder(newOrder(req.body, req.user)));
   });
 
-  /** Adds a new Pending Approval order from a validated body (POST and CSV import). */
-  const createOrder = (body, user) => {
+  /** A new Pending Approval order from a validated body (POST and CSV import). The store gives it its id. */
+  const newOrder = (body, user) => {
     const { symbol, side, quantity, limitPrice, clientOrderId = null } = body;
-    const order = {
-      id: `ORD-${state.nextOrderNumber++}`,
+    return {
       clientOrderId,
       symbol,
       side,
@@ -489,12 +492,10 @@ export function createApp({ seed = loadSeed(), config: configOverrides = {} } = 
       rejectionReason: null,
       ...ticketFields(body),
     };
-    state.orders.push(order);
-    return order;
   };
 
-  app.get('/api/orders/:id', (req, res) => {
-    const order = state.orders.find(o => o.id === req.params.id);
+  app.get('/api/orders/:id', async (req, res) => {
+    const order = await store.getOrder(req.params.id);
     if (!order) {
       res.status(404).json({ error: `Order ${req.params.id} not found.` });
       return;
@@ -502,17 +503,17 @@ export function createApp({ seed = loadSeed(), config: configOverrides = {} } = 
     res.json(order);
   });
 
-  const isDuplicateClientId = (clientOrderId, exceptId) =>
-    !!clientOrderId && state.orders.some(order => order.clientOrderId === clientOrderId && order.id !== exceptId);
-
-  /** PATCH, PUT and DELETE: 404 → 403 (not the owner) → 409 (no longer pending), in that order. */
-  const findOwnPendingOrder = (req, res) => {
-    const order = state.orders.find(o => o.id === req.params.id);
+  /**
+   * The order when it is still pending; otherwise it answers and returns null. Checks in this order: 404 →
+   * 403 (ownOnly: not the owner) → 409 (already decided).
+   */
+  const findPendingOrder = async (req, res, { ownOnly }) => {
+    const order = await store.getOrder(req.params.id);
     if (!order) {
       res.status(404).json({ error: `Order ${req.params.id} not found.` });
       return null;
     }
-    if (order.createdBy !== req.user.username) {
+    if (ownOnly && order.createdBy !== req.user.username) {
       res.status(403).json({ error: 'You can only change your own orders.' });
       return null;
     }
@@ -523,11 +524,21 @@ export function createApp({ seed = loadSeed(), config: configOverrides = {} } = 
     return order;
   };
 
+  /**
+   * Another request decided or deleted the order between our check and our change (say, two approvers at once), so the
+   * store changed nothing. Checking again gives the right 404 or 409.
+   */
+  const answerLostRace = async (req, res, options) => {
+    if (await findPendingOrder(req, res, options)) {
+      res.status(409).json({ error: `Order ${req.params.id} was changed by another request. Try again.` });
+    }
+  };
+
   const isPlainObject = value => typeof value === 'object' && value !== null && !Array.isArray(value);
 
   // Partial update: only the keys sent change.
-  app.patch('/api/orders/:id', requireRole('trader'), (req, res) => {
-    const order = findOwnPendingOrder(req, res);
+  app.patch('/api/orders/:id', requireRole('trader'), async (req, res) => {
+    const order = await findPendingOrder(req, res, { ownOnly: true });
     if (!order) return;
     const body = req.body;
     if (!isPlainObject(body) || Object.keys(body).length === 0) {
@@ -544,94 +555,89 @@ export function createApp({ seed = loadSeed(), config: configOverrides = {} } = 
     if ('timeInForce' in body && body.timeInForce !== 'GTD' && !('goodTillDate' in body)) merged.goodTillDate = null;
     const fields = Object.keys(body).filter(key => EDITABLE_FIELDS.includes(key));
     if ((fields.includes('timeInForce') || fields.includes('goodTillDate')) && !fields.includes('goodTillDate')) fields.push('goodTillDate');
-    Object.assign(errors, validateOrder(merged, seed.symbols, fields));
+    Object.assign(errors, validateOrder(merged, await store.listSymbols(), fields));
     if (Object.keys(errors).length > 0) {
       res.status(400).json({ error: 'Validation failed.', details: errors });
       return;
     }
-    if (isDuplicateClientId(body.clientOrderId, order.id)) {
-      res.status(409).json({ error: `clientOrderId ${body.clientOrderId} already exists.` });
-      return;
-    }
-    for (const key of Object.keys(body)) order[key] = body[key];
-    order.goodTillDate = merged.goodTillDate ?? null;
-    if ('notes' in body && !body.notes) order.notes = null;
-    order.updatedAt = new Date().toISOString();
-    res.json(order);
+    const changes = { ...body, goodTillDate: merged.goodTillDate ?? null, updatedAt: new Date().toISOString() };
+    if ('notes' in body && !body.notes) changes.notes = null;
+    const updated = await store.updatePendingOrder(order.id, changes);
+    if (updated) res.json(updated);
+    else await answerLostRace(req, res, { ownOnly: true });
   });
 
   // Full replacement of the editable fields; a missing clientOrderId becomes null.
-  app.put('/api/orders/:id', requireRole('trader'), (req, res) => {
-    const order = findOwnPendingOrder(req, res);
+  app.put('/api/orders/:id', requireRole('trader'), async (req, res) => {
+    const order = await findPendingOrder(req, res, { ownOnly: true });
     if (!order) return;
     const body = isPlainObject(req.body) ? req.body : {};
-    const errors = validateOrder(body, seed.symbols);
+    const errors = validateOrder(body, await store.listSymbols());
     if (!errors.symbol && body.symbol !== order.symbol) errors.symbol = 'Symbol cannot be changed.';
     if (Object.keys(errors).length > 0) {
       res.status(400).json({ error: 'Validation failed.', details: errors });
       return;
     }
-    const clientOrderId = body.clientOrderId ?? null;
-    if (isDuplicateClientId(clientOrderId, order.id)) {
-      res.status(409).json({ error: `clientOrderId ${clientOrderId} already exists.` });
-      return;
-    }
-    Object.assign(order, { side: body.side, quantity: body.quantity, limitPrice: body.limitPrice, clientOrderId, ...ticketFields(body) });
-    order.updatedAt = new Date().toISOString();
-    res.json(order);
+    const updated = await store.updatePendingOrder(order.id, {
+      side: body.side,
+      quantity: body.quantity,
+      limitPrice: body.limitPrice,
+      clientOrderId: body.clientOrderId ?? null,
+      ...ticketFields(body),
+      updatedAt: new Date().toISOString(),
+    });
+    if (updated) res.json(updated);
+    else await answerLostRace(req, res, { ownOnly: true });
   });
 
-  app.delete('/api/orders/:id', requireRole('trader'), (req, res) => {
-    const order = findOwnPendingOrder(req, res);
+  app.delete('/api/orders/:id', requireRole('trader'), async (req, res) => {
+    const order = await findPendingOrder(req, res, { ownOnly: true });
     if (!order) return;
-    state.orders = state.orders.filter(o => o.id !== order.id);
-    res.status(204).end();
+    if (await store.deletePendingOrder(order.id)) res.status(204).end();
+    else await answerLostRace(req, res, { ownOnly: true });
   });
 
-  const decide = status => (req, res) => {
-    const order = state.orders.find(o => o.id === req.params.id);
-    if (!order) {
-      res.status(404).json({ error: `Order ${req.params.id} not found.` });
-      return;
-    }
-    if (order.status !== 'Pending Approval') {
-      res.status(409).json({ error: `Order ${order.id} is already ${order.status}.` });
-      return;
-    }
+  const decide = status => async (req, res) => {
+    const order = await findPendingOrder(req, res, { ownOnly: false });
+    if (!order) return;
     // Reject takes an optional reason (1-200 characters once trimmed); an empty body works as before.
     const reason = status === 'Rejected' ? req.body?.reason : undefined;
     if (reason !== undefined && reason !== null && (typeof reason !== 'string' || !reason.trim() || reason.trim().length > 200)) {
       res.status(400).json({ error: 'Validation failed.', details: { reason: 'Reason must be 1 to 200 characters.' } });
       return;
     }
-    if (typeof reason === 'string') order.rejectionReason = reason.trim();
-    order.status = status;
-    order.decidedBy = req.user.username;
-    order.decidedAt = new Date().toISOString();
-    if (status === 'Approved') startExecution(order);
-    res.json(order);
+    const changes = { status, decidedBy: req.user.username, decidedAt: new Date().toISOString() };
+    if (typeof reason === 'string') changes.rejectionReason = reason.trim();
+    if (status === 'Approved') changes.executionStatus = 'Working';
+    const decided = await store.updatePendingOrder(order.id, changes);
+    if (!decided) {
+      await answerLostRace(req, res, { ownOnly: false });
+      return;
+    }
+    if (status === 'Approved') startExecution(decided.id);
+    res.json(decided);
   };
 
   /**
    * An approved order fills on its own, so tests have something to poll for: Working now, Partially Filled after
-   * half of fillDelayMs, Filled after fillDelayMs. Each step looks the order up again and does nothing if it is gone
-   * (deleted, or replaced by a reset).
+   * half of fillDelayMs, Filled after fillDelayMs. A step does nothing when a reset came in between, or when the
+   * order is gone or no longer in the status the step expects (the store checks that).
    */
-  const startExecution = order => {
-    order.executionStatus = 'Working';
-    const step = (delay, update) =>
-      setTimeout(() => {
-        const current = state.orders.find(o => o.id === order.id);
-        if (current === order) update(current);
+  const startExecution = orderId => {
+    const startedIn = resetGeneration;
+    const step = (delay, from, getChanges) =>
+      setTimeout(async () => {
+        if (startedIn !== resetGeneration) return;
+        try {
+          await store.updateExecution(orderId, from, getChanges());
+        } catch (error) {
+          // Nobody waits for a timer, so an error here (say, the database is down) must not stop the server.
+          console.error(`Could not update the execution of ${orderId}:`, error);
+        }
       }, delay).unref();
     const delay = config.fillDelayMs;
-    step(delay / 2, current => {
-      if (current.executionStatus === 'Working') current.executionStatus = 'Partially Filled';
-    });
-    step(delay, current => {
-      current.executionStatus = 'Filled';
-      current.filledAt = new Date().toISOString();
-    });
+    step(delay / 2, ['Working'], () => ({ executionStatus: 'Partially Filled' }));
+    step(delay, ['Working', 'Partially Filled'], () => ({ executionStatus: 'Filled', filledAt: new Date().toISOString() }));
   };
 
   app.post('/api/orders/:id/approve', requireRole('approver'), decide('Approved'));
@@ -649,6 +655,10 @@ export function createApp({ seed = loadSeed(), config: configOverrides = {} } = 
       res.status(413).json({ error: 'Request body is too large.' });
       return;
     }
+    if (err instanceof DuplicateClientOrderIdError) {
+      res.status(409).json({ error: err.message });
+      return;
+    }
     console.error(err);
     res.status(500).json({ error: 'Internal server error.' });
   });
@@ -657,8 +667,8 @@ export function createApp({ seed = loadSeed(), config: configOverrides = {} } = 
 
   const page = name => (_req, res) => res.sendFile(path.join(publicDir, `${name}.html`));
 
-  const requirePageUser = role => (req, res, next) => {
-    const user = currentUser(req);
+  const requirePageUser = role => async (req, res, next) => {
+    const user = await currentUser(req);
     if (!user) {
       res.redirect(`/login?next=${encodeURIComponent(req.originalUrl)}`);
       return;
@@ -670,7 +680,7 @@ export function createApp({ seed = loadSeed(), config: configOverrides = {} } = 
     next();
   };
 
-  app.get('/', (req, res) => res.redirect(currentUser(req) ? '/orders' : '/login'));
+  app.get('/', async (req, res) => res.redirect((await currentUser(req)) ? '/orders' : '/login'));
   app.get('/login', page('login'));
   app.get('/orders', requirePageUser(), page('orders'));
   app.get('/orders/new', requirePageUser('trader'), page('order-new'));
@@ -687,7 +697,23 @@ export function createApp({ seed = loadSeed(), config: configOverrides = {} } = 
 const isMain = process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href;
 if (isMain) {
   const port = Number(process.env.PORT) || 3300;
-  createApp().listen(port, () => {
-    console.log(`Trade Desk Lite running on http://localhost:${port}`);
+  const seed = loadSeed();
+  const store = createStore({ seed, databaseUrl: process.env.DATABASE_URL });
+  try {
+    await store.init();
+  } catch (error) {
+    console.error(`Could not open the PostgreSQL database in DATABASE_URL: ${error.message || error.code}`);
+    console.error('Start it with "docker compose up -d", or unset DATABASE_URL to keep the data in memory.');
+    process.exit(1);
+  }
+  const server = createApp({ seed, store }).listen(port, () => {
+    console.log(`Trade Desk Lite running on http://localhost:${port}${store.kind === 'postgres' ? ' (data in PostgreSQL)' : ''}`);
   });
+  const stop = async () => {
+    server.close();
+    await store.close();
+    process.exit(0);
+  };
+  process.once('SIGINT', stop);
+  process.once('SIGTERM', stop);
 }

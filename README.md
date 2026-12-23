@@ -4,7 +4,7 @@
 
 A Playwright + TypeScript test framework for **Practice-App-v2** (Trade Desk Lite), a small order-ticket web app with trader and approver roles. It shows how standalone Playwright scripts (kept in `challenges/`) become a structured suite: custom fixtures, page objects, a typed API client, saved sessions per role, and UI, API and hybrid tests that run fully parallel.
 
-The application under test lives in [`practice-app-v2/`](practice-app-v2/README.md). It is a fake Express app that keeps all data in memory.
+The application under test lives in [`practice-app-v2/`](practice-app-v2/README.md). It is a fake Express app that keeps its data in memory, or in PostgreSQL when `DATABASE_URL` is set.
 
 ## Stack
 
@@ -14,6 +14,7 @@ The application under test lives in [`practice-app-v2/`](practice-app-v2/README.
 | Language | TypeScript (strict), ES modules |
 | Structure | Custom fixtures, page objects, typed API client, `setup` project for storage state |
 | Application under test | Practice-App-v2 (Node.js + Express), started by Playwright's `webServer` |
+| Database (optional) | PostgreSQL 16 in Docker |
 | Code quality | `tsc --noEmit`, oxlint, Prettier |
 | CI | GitHub Actions: lint, typecheck, the app's own tests, the Playwright suite, HTML report artifact |
 | Runtime | Node.js 24 (see `.nvmrc`) |
@@ -38,6 +39,8 @@ The application under test lives in [`practice-app-v2/`](practice-app-v2/README.
 ├── types/order.ts           API types (Order, CreateOrderRequest, ...)
 ├── challenges/              Standalone practice scripts against the same app (see below)
 ├── practice-app-v2/         The application under test, with its own node:test suite
+├── docker-compose.yml       Optional PostgreSQL for the app
+├── docker/postgres/init/    Creates the databases on the first start
 ├── playwright.config.ts     Projects, reporters, webServer
 ├── NOTES.md                 Design notes
 └── .env.example             Template for .env
@@ -71,6 +74,17 @@ You don't have to start it yourself: `npm test` starts it through `webServer` an
 npm run app               # http://localhost:3300
 npm test --prefix practice-app-v2   # the app's own node:test suite
 ```
+
+### With PostgreSQL (optional)
+
+The app needs no database. To keep its data in PostgreSQL instead of memory, start the container and pass `DATABASE_URL`:
+
+```bash
+docker compose up -d
+DATABASE_URL=postgres://tradedesk:tradedesk@localhost:5432/trade_desk_livelab npm run app
+```
+
+`docker compose down` stops it and keeps the data. The tables, reset and restart behavior are described in the [Practice-App-v2 README](practice-app-v2/README.md#database-optional).
 
 ## Running the tests
 

@@ -2,7 +2,7 @@
 
 A small, fake order-ticket app: the **system under test** for the Playwright Live Lab challenges in PW-Live-Lab. It is Trade Desk Lite grown for live-coding practice; the in-app brand stays "Trade Desk Lite", so existing locators keep working.
 
-All data is fake and kept in memory. Restarting the server resets everything.
+All data is fake. By default it is kept in memory, so restarting the server resets everything. The app can also keep it in PostgreSQL: see [Database (optional)](#database-optional).
 
 ## Run it
 
@@ -15,7 +15,44 @@ npm run start:qa    # http://localhost:3200  (qa)
 npm test            # the app's own node:test suite
 ```
 
-`PORT` decides the port (`npm start` defaults to 3300). `GET /api/health` answers `{ "ok": true, "app": "practice-app-v2" }` when it is up.
+`PORT` decides the port (`npm start` defaults to 3300). `GET /api/health` answers `{ "ok": true, "app": "practice-app-v2", "storage": "memory" }` when it is up.
+
+## Database (optional)
+
+The app reads one variable, `DATABASE_URL`:
+
+| `DATABASE_URL` | Where the data lives | After a restart |
+|---|---|---|
+| not set | In memory (`store/inMemoryStore.js`) | Back to the seed data |
+| set | PostgreSQL (`store/postgresStore.js`) | Kept |
+
+Both stores have the same methods (listed in `store/index.js`) and give the same API responses. The repo's `docker-compose.yml` runs PostgreSQL 16. From the repo root, with Docker Desktop running:
+
+```bash
+docker compose up -d       # start PostgreSQL on localhost:5432
+docker compose ps          # wait for "healthy"
+DATABASE_URL=postgres://tradedesk:tradedesk@localhost:5432/trade_desk_livelab npm --prefix practice-app-v2 start
+```
+
+`/api/health` then shows `"storage": "postgres"`. To look at the data yourself:
+
+```bash
+docker compose exec postgres psql -U tradedesk -d trade_desk_livelab -c "SELECT id, status, created_by FROM orders ORDER BY order_number"
+```
+
+```bash
+docker compose down        # stop, keep the data
+docker compose down -v     # stop and delete the data; the next start creates empty databases again
+```
+
+- **Databases:** `trade_desk_livelab` for this app and `trade_desk_agents` for a later one (same URL, other name). User and password are both `tradedesk`: throwaway values, reachable from this computer only.
+- **Another port:** `PGPORT=5433 docker compose up -d`, and use 5433 in `DATABASE_URL`.
+- **Tables:** `users`, `symbols` (with their quotes), `orders`, `watchlist_items` and `counters`, defined in `store/schema.sql`. The app creates them at start and fills them from `data/seed.json` when they are empty.
+- **Reset:** `POST /api/test/reset` puts every table back to the seed data in one transaction. Sessions are in memory, so they survive.
+- **Restart:** the data stays. Fill timers don't, so an order that was still Working or Partially Filled is set to Filled at the next start.
+- **Database down:** the app doesn't start without it. If it goes away later, requests answer 500 and `/api/health` 503 until it is back; the app reconnects by itself.
+- **Self-tests:** `npm test` always uses memory, even when `DATABASE_URL` is set, because only `npm start` reads it. To run the store checks on PostgreSQL too, create a spare database (they reset it) and pass it as `TEST_DATABASE_URL`.
+- **Playwright:** `playwright.config.ts` loads the repo's `.env`, so a `DATABASE_URL` there also reaches the app that the tests start.
 
 ## Users
 
@@ -50,13 +87,13 @@ Useful hooks for locators: form fields have labels, buttons have names, and stat
 - **UI:** signing in sets an HTTP-only `tdl_session` cookie, which Playwright's `storageState` captures.
 - **API:** `POST /api/auth/login` returns `{ token }`. Send it as `Authorization: Bearer <token>`.
 
-Both are kept in memory, so restarting the app logs everyone out. Re-run your auth script after a restart.
+Both are kept in memory, in PostgreSQL mode too, so restarting the app logs everyone out. Re-run your auth script after a restart.
 
 ## API
 
 | Method & path | Auth | Result |
 |---|---|---|
-| `GET /api/health` | none | `200 { ok: true, app: "practice-app-v2" }` |
+| `GET /api/health` | none | `200 { ok: true, app: "practice-app-v2", storage: "memory" }`. With PostgreSQL: `storage: "postgres", db: "ok"`, or `503 { ok: false, …, db: "error" }` when the database can't be reached |
 | `POST /api/auth/login` | none | `{ username, password }` → `200 { token, user }`, or `401` |
 | `POST /api/auth/logout` | cookie or Bearer | `204`; ends the cookie session and/or the Bearer token sent |
 | `GET /api/me` | yes | Current user |
@@ -112,3 +149,4 @@ Execution (eventual consistency): approving answers at once with `executionStatu
 - V2-09: Native dialogs: confirm (cancel), prompt (reject with reason) and alert (`rejectionReason` on reject, Cancel order and Reject with reason… on the details page, the Upload alert; /approvals keeps working without dialogs)
 - V2-10: Quote popup (new tab) and quote iframe widget (seed quotes, `GET /api/quotes/:symbol`, `/quotes/:symbol`, "Open quote" with `target=_blank`, `/widgets/quote` in the ticket's "Market quote" iframe with "Use last price" via `postMessage`)
 - V2-11: Tooltip, keyboard shortcuts and drag-and-drop watchlist (the Limit price tooltip, `/`, `Escape` and `Alt+N` on /orders, `GET/PUT /api/watchlist` and the /watchlist page with HTML5 drag and drop)
+- V2-12: Optional PostgreSQL storage (`DATABASE_URL`, one store interface with an in-memory and a PostgreSQL version in `store/`, `storage` and `db` in `/api/health`, `docker-compose.yml` in the repo root)
