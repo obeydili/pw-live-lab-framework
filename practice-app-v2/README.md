@@ -34,7 +34,7 @@ docker compose ps          # wait for "healthy"
 DATABASE_URL=postgres://tradedesk:tradedesk@localhost:5432/trade_desk_livelab npm --prefix practice-app-v2 start
 ```
 
-`/api/health` then shows `"storage": "postgres"`. To look at the data yourself:
+`npm run app:db` in the repo root is the short form of that last line. `/api/health` then shows `"storage": "postgres"`. To look at the data yourself:
 
 ```bash
 docker compose exec postgres psql -U tradedesk -d trade_desk_livelab -c "SELECT id, status, created_by FROM orders ORDER BY order_number"

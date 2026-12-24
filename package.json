@@ -4,6 +4,7 @@
   "description": "Playwright + TypeScript test framework for Practice-App-v2: fixtures, page objects and a typed API client covering UI, API and hybrid flows.",
   "scripts": {
     "app": "npm --prefix practice-app-v2 start",
+    "app:db": "DATABASE_URL=postgres://tradedesk:tradedesk@localhost:5432/trade_desk_livelab npm run app",
     "app:install": "npm --prefix practice-app-v2 ci",
     "challenge": "tsx",
     "test": "playwright test",

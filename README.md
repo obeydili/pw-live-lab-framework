@@ -77,12 +77,14 @@ npm test --prefix practice-app-v2   # the app's own node:test suite
 
 ### With PostgreSQL (optional)
 
-The app needs no database. To keep its data in PostgreSQL instead of memory, start the container and pass `DATABASE_URL`:
+The app needs no database. To keep its data in PostgreSQL instead of memory, start the container, then the app with `app:db`:
 
 ```bash
 docker compose up -d
-DATABASE_URL=postgres://tradedesk:tradedesk@localhost:5432/trade_desk_livelab npm run app
+npm run app:db            # npm run app with DATABASE_URL set to the local database
 ```
+
+`/api/health` then shows `"storage": "postgres"`. With plain `npm run app` it shows `"memory"`, even when the container is running.
 
 `docker compose down` stops it and keeps the data. The tables, reset and restart behavior are described in the [Practice-App-v2 README](practice-app-v2/README.md#database-optional).
 
